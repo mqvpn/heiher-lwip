@@ -11,12 +11,14 @@
 #error "This tests needs TCP_QUEUE_OOSEQ enabled"
 #endif
 
-/* Regression tests for the fixes to src/core/tcp_in.c taken from upstream
- * lwIP. Each test and its helpers are copied unchanged from upstream's
- * test/unit/tcp/test_tcp.c or test_tcp_oos.c:
+/* Regression tests for the fixes to src/core/tcp_in.c. The first three
+ * fixes are upstream lwIP's; their tests and the helpers are copied
+ * unchanged from upstream's test/unit/tcp/test_tcp.c or test_tcp_oos.c:
  * - test_tcp_syn_rcvd_ack_seq_window: 6a3a9442 (bug #68927)
  * - test_tcp_recv_ooseq_straddle_rxwin: 3b94c1ab (CVE-2026-147166)
  * - test_tcp_recv_ooseq_fin_at_rxwin_edge: 777e6d40 (bug #68416)
+ * test_tcp_recv_ooseq_fin_takeover_at_rxwin_edge is this fork's, for the FIN
+ * that tcp_oos_insert_segment() hands to a segment ending at the window edge.
  */
 
 /** CHECK_SEGMENTS_ON_OOSEQ:
@@ -362,6 +364,73 @@ START_TEST(test_tcp_recv_ooseq_fin_at_rxwin_edge)
 }
 END_TEST
 
+/** An out-of-sequence segment that reaches the right edge of the receive
+ * window must not take over a queued FIN: the FIN would then be one sequence
+ * number past the window. */
+START_TEST(test_tcp_recv_ooseq_fin_takeover_at_rxwin_edge)
+{
+#if !TCP_OOSEQ_MAX_BYTES && !TCP_OOSEQ_MAX_PBUFS
+  struct test_tcp_counters counters;
+  struct tcp_pcb* pcb;
+  struct tcp_seg* last;
+  struct pbuf *p_fin, *p_edge, *p_fill;
+  struct netif netif;
+  u32_t initial_rcv_nxt;
+  int i;
+
+  for (i = 0; i < (int)sizeof(data_full_wnd); i++) {
+    data_full_wnd[i] = (char)i;
+  }
+
+  test_tcp_init_netif(&netif, NULL, &test_local_ip, &test_netmask);
+  memset(&counters, 0, sizeof(counters));
+  counters.expected_data_len = TCP_WND - 1;
+  counters.expected_data = data_full_wnd;
+
+  pcb = test_tcp_new_counters_pcb(&counters);
+  EXPECT_RET(pcb != NULL);
+  tcp_set_state(pcb, ESTABLISHED, &test_local_ip, &test_remote_ip, TEST_LOCAL_PORT, TEST_REMOTE_PORT);
+  pcb->rcv_wnd = TCP_WND;
+  initial_rcv_nxt = pcb->rcv_nxt;
+
+  /* Queue a FIN at the last sequence number inside the window. */
+  p_fin = tcp_create_rx_segment(pcb, NULL, 0, TCP_WND - 1, 0, TCP_ACK | TCP_FIN);
+  EXPECT_RET(p_fin != NULL);
+  test_tcp_input(p_fin, &netif);
+  EXPECT_OOSEQ(tcp_oos_count(pcb) == 1);
+
+  /* 500 bytes from 200 bytes before the window edge: trimmed to the window,
+     the segment covers the queued FIN. */
+  p_edge = tcp_create_rx_segment(pcb, &data_full_wnd[TCP_WND - 200], 500, TCP_WND - 200, 0, TCP_ACK);
+  EXPECT_RET(p_edge != NULL);
+  test_tcp_input(p_edge, &netif);
+  EXPECT_RET(pcb->ooseq != NULL);
+  last = pcb->ooseq;
+  while (last->next != NULL) {
+    last = last->next;
+  }
+  EXPECT(TCP_SEQ_LEQ(last->tcphdr->seqno + TCP_TCPLEN(last), pcb->rcv_nxt + pcb->rcv_wnd));
+
+  /* In-sequence data up to the queued segment: everything queued is then
+     taken in order, within the window. */
+  p_fill = tcp_create_rx_segment(pcb, data_full_wnd, TCP_WND - 200, 0, 0, TCP_ACK);
+  EXPECT_RET(p_fill != NULL);
+  test_tcp_input(p_fill, &netif);
+  EXPECT(pcb->ooseq == NULL);
+  EXPECT(pcb->rcv_nxt == initial_rcv_nxt + TCP_WND);
+  EXPECT(pcb->rcv_wnd == 1);
+  EXPECT(counters.recved_bytes == TCP_WND - 1);
+  EXPECT(counters.close_calls == 1);
+  EXPECT(counters.err_calls == 0);
+
+  EXPECT(MEMP_STATS_GET(used, MEMP_TCP_PCB) == 1);
+  tcp_abort(pcb);
+  EXPECT(MEMP_STATS_GET(used, MEMP_TCP_PCB) == 0);
+#endif /* !TCP_OOSEQ_MAX_BYTES && !TCP_OOSEQ_MAX_PBUFS */
+  LWIP_UNUSED_ARG(_i);
+}
+END_TEST
+
 /** Create the suite including all tests for this module */
 Suite *
 tcp_in_suite(void)
@@ -369,7 +438,8 @@ tcp_in_suite(void)
   testfunc tests[] = {
     TESTFUNC(test_tcp_syn_rcvd_ack_seq_window),
     TESTFUNC(test_tcp_recv_ooseq_straddle_rxwin),
-    TESTFUNC(test_tcp_recv_ooseq_fin_at_rxwin_edge)
+    TESTFUNC(test_tcp_recv_ooseq_fin_at_rxwin_edge),
+    TESTFUNC(test_tcp_recv_ooseq_fin_takeover_at_rxwin_edge)
   };
   return create_suite("TCP_IN", tests, sizeof(tests)/sizeof(testfunc), tcp_oos_setup, tcp_oos_teardown);
 }
