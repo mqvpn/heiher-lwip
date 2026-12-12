@@ -145,3 +145,28 @@ jobs:
       - name: Build
         run: |
           make CC=clang ENABLE_STATIC=1 -j`nproc`
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # Without alignment checks, like upstream's unit tests: lwIP aligns
+        # its memory pools to MEM_ALIGNMENT only.
+        include:
+          - name: asserts
+            cflags: -O1 -g -fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize-recover=all
+          - name: noasserts
+            cflags: -O1 -g -fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize-recover=all -DLWIP_NOASSERT
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+      - name: Prepare
+        run: |
+          sudo apt update
+          sudo apt install -y check
+      - name: Test ${{ matrix.name }}
+        run: |
+          make -C test/unit check CFLAGS="${{ matrix.cflags }}"
